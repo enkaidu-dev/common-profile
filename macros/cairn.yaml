@@ -4,19 +4,24 @@
 # The model never orchestrates: each forked session gets ONE role and edits a
 # single board file through a fixed <END> anchor.
 #
-#   Board         -> tmp/cairn/<name>/board.md, append-only via the <END> sentinel
+#   Board         -> cairn/<name>/board.md, append-only via the <END> sentinel
 #   "complete"    -> @@COMPLETED@@     in the board (goal MET)
 #   "impossible"  -> @@UNSATISFIABLE@@ in the board (goal PROVEN unreachable)
 #   "open intent" -> a line beginning OPEN_INTENT; DONE_INTENT / FAILED_INTENT
 #                    lines are closed
-#   Strikes       -> tmp/cairn/<name>/strikes, one X per interrupted worker; the run
+#   Strikes       -> cairn/<name>/strikes, one X per interrupted worker; the run
 #                    stops at XXX (circuit breaker, reported as ABORTED)
 #   Worker        -> a forked session (push, one prompt, pop retain=none)
 #
 # Interrupt handling (last_prompt_interrupt, checked right after each pop):
-#   user      -> stop the loop; finalize reports INCOMPLETE
-#   any other -> recovery: Explore fails its intent + records a strike; Reason
-#                records a strike and is retried next cycle; Bootstrap is skipped
+#   user     -> stop the loop; finalize reports INCOMPLETE
+#   error    -> stop the loop (LLM or connection failure); finalize reports
+#               INCOMPLETE if it can run. Re-invoke the same command to resume.
+#               Stopping is deliberate: retrying needs a prompt, which would
+#               fail too while the server is down, so errors cannot be counted.
+#   tripwire -> recovery: Explore fails its intent + records a strike; Reason
+#               records a strike and is retried next cycle
+# Bootstrap runs only on a fresh board, so a resumed run skips it.
 #
 # Terminal statuses reported by finalize: ACHIEVED, UNSATISFIABLE, ABORTED,
 # INCOMPLETE. Workers write the board directly; safe because runs are sequential.
@@ -28,9 +33,9 @@ cairn_solve:
     - Usage: `!cairn_solve name="flowtest" origin="<origin>" goal="<goal>"`
   queries:
     - <enter>:
-        - ?break if file_exists=tmp/cairn/%{name}/board.md
+        - ?break if file_exists=cairn/%{name}/board.md
         - |
-          Use write_text_file to create the file "tmp/cairn/%{name}/board.md" with
+          Use write_text_file to create the file "cairn/%{name}/board.md" with
           EXACTLY these lines and nothing else:
 
           # Cairn board: %{name}
@@ -39,39 +44,45 @@ cairn_solve:
           <END>
 
           Then say "init done".
-    # BOOTSTRAP — one clean attempt, in its own forked session
-    - /session push keep_tools=yes keep_prompts=no keep_history=no
-    - |
-      You are the BOOTSTRAP step: one direct attempt to satisfy the goal before
-      any search. Do exactly this:
-      1. read_text_file "tmp/cairn/%{name}/board.md". The GOAL line is the goal;
-         FACT lines are confirmed findings.
-      2. Try to satisfy the GOAL directly.
-         - If you DEFINITIVELY satisfy it: use str_replace_in_text_file to
-           replace the text "<END>" with your goal fact line
-           "FACT goal [from=origin]: <one sentence why it is met>", then a line
-           break, then the token @@COMPLETED@@ on its own line, then a line
-           break, then "<END>" again.
-         - If you confirm a partial finding only: replace "<END>" with
-           "FACT f001 [from=origin]: <finding>", a line break, then "<END>".
-         - If the task clearly cannot be finished in one pass: change nothing.
-      3. Record only confirmed facts; never guess. Edit only via the file tools.
-         If you run any script, put it under "tmp/cairn/%{name}/scratch/" (create it
-         if needed) and leave it in place; do not scatter files in the project root.
-      Say "bootstrap done".
-    - /session pop retain=none
-    - ?break if last_prompt_interrupt=user
+    # BOOTSTRAP — one clean attempt, in its own forked session; skipped on resume
+    - <enter>:
+        - ?break if file=cairn/%{name}/board.md contains=_INTENT
+        - /session push keep_tools=yes keep_prompts=no keep_history=no
+        - |
+          You are the BOOTSTRAP step: one direct attempt to satisfy the goal before
+          any search. Do exactly this:
+          1. read_text_file "cairn/%{name}/board.md". The GOAL line is the goal;
+             FACT lines are confirmed findings.
+          2. Try to satisfy the GOAL directly.
+             - If you DEFINITIVELY satisfy it: use str_replace_in_text_file to
+               replace the text "<END>" with your goal fact line
+               "FACT goal [from=origin]: <one sentence why it is met>", then a line
+               break, then the token @@COMPLETED@@ on its own line, then a line
+               break, then "<END>" again.
+             - If you confirm a partial finding only: replace "<END>" with
+               "FACT f001 [from=origin]: <finding>", a line break, then "<END>".
+             - If the task clearly cannot be finished in one pass: change nothing.
+          3. Record only confirmed facts; never guess. Edit only via the file tools.
+             If you run any script, put it under "cairn/%{name}/scratch/" (create it
+             if needed) and leave it in place; do not scatter files in the project root.
+          Say "bootstrap done".
+        - /session pop retain=none
+    # No interrupt check here: on a resume no prompt has run yet, so the tracker
+    # still holds the previous run's interrupt. An interrupted bootstrap simply
+    # falls through to the loop, whose first Reason prompt hits any persisting
+    # error and exits.
     - "!cairn_loop name=%{name}"
     # FINALIZE — one forked session, runs once after the loop halts
     - /session push keep_tools=yes keep_prompts=no keep_history=no
     - |
       You are the FINALIZE step. Do exactly this:
-      1. read_text_file "tmp/cairn/%{name}/board.md", and read_text_file
-         "tmp/cairn/%{name}/strikes" if that file exists.
-      2. write_text_file "tmp/cairn/%{name}/result.md" containing: the GOAL; the
+      1. read_text_file "cairn/%{name}/board.md", and read_text_file
+         "cairn/%{name}/strikes" if that file exists.
+      2. write_text_file "cairn/%{name}/result.md" containing: the GOAL; the
          TERMINAL STATUS — "ACHIEVED" if the board contains @@COMPLETED@@,
          "UNSATISFIABLE" if it contains @@UNSATISFIABLE@@, "ABORTED" if the
-         strikes file contains XXX, otherwise "INCOMPLETE"; the number of X
+         strikes file contains XXX, otherwise "INCOMPLETE" (and in that case add
+         that the run can be resumed by re-invoking the same command); the number of X
          characters in the strikes file (0 if it does not exist); the ordered
          chain of FACT lines from origin to the goal fact; the intents that ended
          as DONE_INTENT; and the intents that ended as FAILED_INTENT. Do not
@@ -86,14 +97,14 @@ cairn_loop:
     @@COMPLETED@@, @@UNSATISFIABLE@@, three strikes, or a user interrupt.
     Internal; invoked by cairn_solve.
   queries:
-    - ?break if file=tmp/cairn/%{name}/board.md contains=@@COMPLETED@@
-    - ?break if file=tmp/cairn/%{name}/board.md contains=@@UNSATISFIABLE@@
-    - ?break if file=tmp/cairn/%{name}/strikes contains=XXX
+    - ?break if file=cairn/%{name}/board.md contains=@@COMPLETED@@
+    - ?break if file=cairn/%{name}/board.md contains=@@UNSATISFIABLE@@
+    - ?break if file=cairn/%{name}/strikes contains=XXX
     # REASON — forked session
     - /session push keep_tools=yes keep_prompts=no keep_history=no
     - |
       You are the REASON step. Do exactly this:
-      1. read_text_file "tmp/cairn/%{name}/board.md". FACT lines are confirmed
+      1. read_text_file "cairn/%{name}/board.md". FACT lines are confirmed
          findings; OPEN_INTENT lines are directions not yet explored;
          FAILED_INTENT lines are directions whose worker crashed without a
          finding.
@@ -123,33 +134,35 @@ cairn_loop:
       Edit only via the file tools. Say "reason done".
     - /session pop retain=none
     - ?break if last_prompt_interrupt=user
-    # REASON RECOVERY — runs only if Reason was interrupted; Reason retries next cycle
+    - ?break if last_prompt_interrupt=error
+    # REASON RECOVERY — runs only if the tripwire stopped Reason; Reason retries next cycle
     - <enter>:
-        - ?break unless last_prompt_interrupt=any
+        - ?break unless last_prompt_interrupt=tripwire
         - /session push keep_tools=yes keep_prompts=no keep_history=no
         - |
-          Record one strike. If the file "tmp/cairn/%{name}/strikes" exists,
-          read_text_file it; then write_text_file "tmp/cairn/%{name}/strikes" with its
+          Record one strike. If the file "cairn/%{name}/strikes" exists,
+          read_text_file it; then write_text_file "cairn/%{name}/strikes" with its
           previous content followed by exactly one more X (just "X" if it did not
           exist). Do nothing else. Say "strike recorded".
         - /session pop retain=none
-    - ?break if file=tmp/cairn/%{name}/board.md contains=@@COMPLETED@@
-    - ?break if file=tmp/cairn/%{name}/board.md contains=@@UNSATISFIABLE@@
+    - ?break if last_prompt_interrupt=error
+    - ?break if file=cairn/%{name}/board.md contains=@@COMPLETED@@
+    - ?break if file=cairn/%{name}/board.md contains=@@UNSATISFIABLE@@
     # EXPLORE — forked session, skipped when no open intents remain
     - <enter>:
-        - ?break unless file=tmp/cairn/%{name}/board.md contains=OPEN_INTENT
+        - ?break unless file=cairn/%{name}/board.md contains=OPEN_INTENT
         - /session push keep_tools=yes keep_prompts=no keep_history=no
         - |
           You are the EXPLORE step. Do exactly this:
-          1. read_text_file "tmp/cairn/%{name}/board.md".
+          1. read_text_file "cairn/%{name}/board.md".
           2. Find the LAST line that begins with "OPEN_INTENT" — that is your
              assigned intent. Note its iNNN id and its [from=...] ids.
           3. Carry out ONLY that direction and produce one confirmed finding (a
              dead end is itself a finding). If it needs computation, write and
              run a ruby script via the ruby shell command and use its output.
-             Put any scripts or temporary files under "tmp/cairn/%{name}/scratch/"
+             Put any scripts or temporary files under "cairn/%{name}/scratch/"
              (create it if needed), named after the intent id — e.g.
-             "tmp/cairn/%{name}/scratch/i007.rb". Do not scatter files in the project
+             "cairn/%{name}/scratch/i007.rb". Do not scatter files in the project
              root, and leave the scripts in place (do not delete them).
           4. Append the finding: use str_replace_in_text_file to replace "<END>"
              with "FACT fNNN [from=<the intent's from ids>]: <finding>", a line
@@ -159,14 +172,15 @@ cairn_loop:
           Edit only via the file tools. Say "explore done".
         - /session pop retain=none
         - ?break if last_prompt_interrupt=user
-        # EXPLORE RECOVERY — runs only if Explore was interrupted
+        - ?break if last_prompt_interrupt=error
+        # EXPLORE RECOVERY — runs only if the tripwire stopped Explore
         - <enter>:
-            - ?break unless last_prompt_interrupt=any
+            - ?break unless last_prompt_interrupt=tripwire
             - /session push keep_tools=yes keep_prompts=no keep_history=no
             - |
               A worker crashed while exploring an intent. Do exactly this, using
               only the file tools and no other reasoning:
-              1. read_text_file "tmp/cairn/%{name}/board.md". Find the LAST line that
+              1. read_text_file "cairn/%{name}/board.md". Find the LAST line that
                  begins with "OPEN_INTENT"; note its iNNN id and [from=...] ids.
               2. Use str_replace_in_text_file to replace "OPEN_INTENT iNNN" with
                  "FAILED_INTENT iNNN" for that id.
@@ -174,11 +188,12 @@ cairn_loop:
                  "FACT fNNN [from=<that intent's from ids>]: exploring iNNN was interrupted by the watchdog; no finding",
                  a line break, then "<END>" (next unused fNNN; count existing
                  FACT lines).
-              4. Record one strike: if "tmp/cairn/%{name}/strikes" exists,
-                 read_text_file it; then write_text_file "tmp/cairn/%{name}/strikes"
+              4. Record one strike: if "cairn/%{name}/strikes" exists,
+                 read_text_file it; then write_text_file "cairn/%{name}/strikes"
                  with its previous content followed by exactly one more X (just
                  "X" if it did not exist).
               Say "recovery done".
             - /session pop retain=none
     - ?break if last_prompt_interrupt=user
+    - ?break if last_prompt_interrupt=error
     - "!cairn_loop name=%{name}"
